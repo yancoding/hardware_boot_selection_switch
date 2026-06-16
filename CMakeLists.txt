@@ -28,9 +28,9 @@ target_link_libraries(${PROJECT_NAME}
         hardware_flash
         hardware_spi
         hardware_sync
+        hardware_uart
         pico_stdlib 
         tinyusb_device 
         tinyusb_board
 )
 pico_add_extra_outputs(${PROJECT_NAME})
-

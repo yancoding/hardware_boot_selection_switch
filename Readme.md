@@ -39,7 +39,70 @@ Raspberry Pi Pico 主板参考照片：
 | `CS` | `GPIO17` | SPI 片选 |
 | `BLK` | `GPIO21` | 背光控制 |
 
-按键接法为 `GPIO28 <-> 3V3`，固件启用内部下拉；按下时为高电平。屏幕显示规则与 `switch.cfg` 保持一致：`0` 显示 Ubuntu，`1` 显示 Windows。USB suspend 时固件会关闭背光，resume 后重新打开并刷新当前状态。
+按键接法为 `GPIO28 <-> 3V3`，固件启用内部下拉；按下时为高电平。屏幕显示规则与 `switch.cfg` 保持一致：`0` 显示 Ubuntu，`1` 显示 Windows。屏幕底部会显示网络状态：`net init` 表示正在初始化，`net wifi` 表示 Wi-Fi 已连接但 MQTT 未就绪，`net mqtt` 表示 MQTT 已连接，`net off` 表示网络流程失败。USB suspend 时固件会关闭背光，resume 后重新打开并刷新当前状态。
+
+## ESP8285 Wi-Fi 与 MQTT
+
+这块 RP2040 Pico W 兼容板的 Wi-Fi 模块是 ESP8285，原理图中它通过 UART 连接到 RP2040：
+
+| RP2040 引脚 | ESP8285 引脚 | 说明 |
+| --- | --- | --- |
+| `GPIO0` | `RXD` | RP2040 发送到 ESP8285 |
+| `GPIO1` | `TXD` | RP2040 接收 ESP8285 |
+
+固件会初始化 `uart0` 为 `115200 8N1`，通过 ESP8285 AT 固件连接 Wi-Fi，然后连接 MQTT broker。Wi-Fi 名称和密码可以保存在本地 `wifi_config.local.h`，该文件已被 git 忽略；仓库中的 `wifi_config.h` 只提供空默认值，保证干净 checkout 可以编译。需要联网测试时先从示例文件复制并填写本机配置：
+
+```bash
+cp wifi_config.example.h wifi_config.local.h
+```
+
+然后编辑 `wifi_config.local.h`：
+
+```c
+#define WIFI_SSID "your-wifi-ssid"
+#define WIFI_PASSWORD "your-wifi-password"
+```
+
+MQTT 配置如下：
+
+| 配置项 | 值 |
+| --- | --- |
+| Broker | `192.168.5.102` |
+| Port | `1883` |
+| Client ID | `pico-001` |
+| 控制主题 | `boot-switch/pico-001/cmd` |
+| 状态主题 | `boot-switch/pico-001/state` |
+| 在线主题 | `boot-switch/pico-001/availability` |
+
+控制主题支持这些文本消息：
+
+| Payload | 行为 |
+| --- | --- |
+| `ubuntu` | 设置 `os_hw_switch=0` |
+| `windows` | 设置 `os_hw_switch=1` |
+| `toggle` | 在 Ubuntu 和 Windows 之间切换 |
+| `status` | 重新发布当前状态 |
+
+Linux 上可以用下面命令查看 USB CDC 串口日志，设备名可能是 `/dev/ttyACM0` 或 `/dev/ttyACM1`：
+
+```bash
+picocom -b 115200 /dev/ttyACM0
+```
+
+可以用 `mosquitto_sub` 观察状态：
+
+```bash
+mosquitto_sub -h 192.168.5.102 -t 'boot-switch/pico-001/#' -v
+```
+
+用 `mosquitto_pub` 发送控制命令：
+
+```bash
+mosquitto_pub -h 192.168.5.102 -t boot-switch/pico-001/cmd -m ubuntu
+mosquitto_pub -h 192.168.5.102 -t boot-switch/pico-001/cmd -m windows
+mosquitto_pub -h 192.168.5.102 -t boot-switch/pico-001/cmd -m toggle
+mosquitto_pub -h 192.168.5.102 -t boot-switch/pico-001/cmd -m status
+```
 
 ## 环境要求
 

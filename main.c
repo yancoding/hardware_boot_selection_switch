@@ -31,8 +31,10 @@
 #include "tusb.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
+#include "hardware/uart.h"
 #include "pico/stdlib.h"
 #include "st7735.h"
+#include "wifi_config.h"
 
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF PROTYPES
@@ -43,6 +45,22 @@
 #define BOOT_SELECTION_MAGIC 0x4C455342u
 #define BOOT_SELECTION_VERSION 1u
 #define BOOT_SELECTION_STORAGE_OFFSET 0x1FF000u
+#define ESP8285_UART_ID uart0
+#define ESP8285_UART_TX_PIN 0
+#define ESP8285_UART_RX_PIN 1
+#define ESP8285_UART_BAUDRATE 115200
+#define MQTT_CLIENT_ID "pico-001"
+#define MQTT_HOST "192.168.5.102"
+#define MQTT_PORT 1883
+#define MQTT_PORT_TEXT "1883"
+#define MQTT_CMD_TOPIC "boot-switch/pico-001/cmd"
+#define MQTT_STATE_TOPIC "boot-switch/pico-001/state"
+#define MQTT_AVAILABILITY_TOPIC "boot-switch/pico-001/availability"
+#define ESP8285_COMMAND_DELAY_MS 500
+#define ESP8285_RESPONSE_TIMEOUT_MS 5000
+#define ESP8285_JOIN_TIMEOUT_MS 30000
+#define MQTT_CONNECT_TIMEOUT_MS 15000
+#define MQTT_AVAILABILITY_INTERVAL_MS 30000
 
 _Static_assert(BOOT_SELECTION_STORAGE_OFFSET % FLASH_SECTOR_SIZE == 0,
               "boot selection storage must be sector-aligned");
@@ -62,6 +80,9 @@ enum  {
 static uint32_t blink_interval_ms = BLINK_NOT_MOUNTED;
 static bool tft_refresh_requested = true;
 static uint8_t current_switch_value = '0';
+static tft_network_status_t current_network_status = TFT_NETWORK_INIT;
+static bool mqtt_ready = false;
+static bool mqtt_state_publish_requested = false;
 
 typedef struct {
   uint32_t magic;
@@ -75,6 +96,10 @@ void led_blinking_task(void);
 void cdc_task(void);
 void button_task(void);
 void tft_display_task(void);
+void esp8285_init(void);
+void esp8285_wifi_task(void);
+static bool set_boot_selection(uint8_t switch_value, const char *source);
+static void set_network_status(tft_network_status_t network_status);
 
 static bool is_valid_switch_value(uint8_t switch_value)
 {
@@ -135,6 +160,42 @@ uint8_t read_switch_value(void)
   return current_switch_value;
 }
 
+static bool set_boot_selection(uint8_t switch_value, const char *source)
+{
+  (void) source;
+
+  if (!is_valid_switch_value(switch_value)) {
+    return false;
+  }
+
+  if (current_switch_value == switch_value) {
+    if (mqtt_ready) {
+      mqtt_state_publish_requested = true;
+    }
+    return false;
+  }
+
+  current_switch_value = switch_value;
+  save_boot_selection();
+  tft_refresh_requested = true;
+
+  if (mqtt_ready) {
+    mqtt_state_publish_requested = true;
+  }
+
+  return true;
+}
+
+static void set_network_status(tft_network_status_t network_status)
+{
+  if (current_network_status == network_status) {
+    return;
+  }
+
+  current_network_status = network_status;
+  tft_refresh_requested = true;
+}
+
 /*------------- MAIN -------------*/
 int main(void)
 {
@@ -144,6 +205,7 @@ int main(void)
   gpio_set_pulls(SWITCH_PIN, false, true);
 
   board_init();
+  esp8285_init();
   load_boot_selection();
   tft_init();
   tusb_init();
@@ -154,11 +216,411 @@ int main(void)
     led_blinking_task();
     button_task();
     tft_display_task();
+    esp8285_wifi_task();
 
     cdc_task();
   }
 
   return 0;
+}
+
+//--------------------------------------------------------------------+
+// ESP8285 WIFI + MQTT
+//--------------------------------------------------------------------+
+static void cdc_write_text(const char *text)
+{
+  if (!tud_cdc_connected()) {
+    return;
+  }
+
+  tud_cdc_write(text, strlen(text));
+  tud_cdc_write_flush();
+}
+
+static void cdc_write_line_for_command(const char *prefix, const char *command)
+{
+  cdc_write_text(prefix);
+  cdc_write_text(command);
+  cdc_write_text("\r\n");
+}
+
+void esp8285_init(void)
+{
+  uart_init(ESP8285_UART_ID, ESP8285_UART_BAUDRATE);
+  gpio_set_function(ESP8285_UART_TX_PIN, GPIO_FUNC_UART);
+  gpio_set_function(ESP8285_UART_RX_PIN, GPIO_FUNC_UART);
+  uart_set_format(ESP8285_UART_ID, 8, 1, UART_PARITY_NONE);
+  uart_set_fifo_enabled(ESP8285_UART_ID, true);
+}
+
+static const char *boot_selection_name(void)
+{
+  return current_switch_value == '0' ? "ubuntu" : "windows";
+}
+
+static void esp8285_write_command(const char *command)
+{
+  uart_write_blocking(ESP8285_UART_ID, (const uint8_t *)command, strlen(command));
+  uart_write_blocking(ESP8285_UART_ID, (const uint8_t *)"\r\n", 2);
+}
+
+static bool esp8285_response_has_success(const char *response, const char *success_token)
+{
+  return strstr(response, success_token) != NULL ||
+         strstr(response, "OK") != NULL ||
+         strstr(response, "ALREADY CONNECTED") != NULL ||
+         strstr(response, "ALREADY SUBSCRIBE") != NULL;
+}
+
+static void mqtt_request_state_publish(void)
+{
+  if (mqtt_ready) {
+    mqtt_state_publish_requested = true;
+  }
+}
+
+static void mqtt_publish_state(void)
+{
+  char command[192];
+  char log_command[192];
+  const char *state = boot_selection_name();
+
+  snprintf(command, sizeof(command),
+           "AT+MQTTPUB=0,\"" MQTT_STATE_TOPIC "\",\"%s\",0,1", state);
+  snprintf(log_command, sizeof(log_command),
+           "AT+MQTTPUB=0,\"" MQTT_STATE_TOPIC "\",\"%s\",0,1", state);
+
+  esp8285_write_command(command);
+  cdc_write_line_for_command("[ESP8285] TX: ", log_command);
+}
+
+static void mqtt_handle_payload(const char *payload)
+{
+  if (strcmp(payload, "ubuntu") == 0) {
+    (void) set_boot_selection('0', "mqtt");
+    mqtt_request_state_publish();
+    cdc_write_text("[MQTT] command: ubuntu\r\n");
+  } else if (strcmp(payload, "windows") == 0) {
+    (void) set_boot_selection('1', "mqtt");
+    mqtt_request_state_publish();
+    cdc_write_text("[MQTT] command: windows\r\n");
+  } else if (strcmp(payload, "toggle") == 0) {
+    uint8_t next_value = current_switch_value == '0' ? '1' : '0';
+    (void) set_boot_selection(next_value, "mqtt");
+    mqtt_request_state_publish();
+    cdc_write_text("[MQTT] command: toggle\r\n");
+  } else if (strcmp(payload, "status") == 0) {
+    mqtt_request_state_publish();
+    cdc_write_text("[MQTT] command: status\r\n");
+  } else {
+    cdc_write_text("[MQTT] ignored command: ");
+    cdc_write_text(payload);
+    cdc_write_text("\r\n");
+  }
+}
+
+static bool mqtt_extract_payload(const char *message, char *payload, size_t payload_size)
+{
+  const char *prefix = "+MQTTSUBRECV:0,\"" MQTT_CMD_TOPIC "\",";
+  const char *start = strstr(message, prefix);
+  if (start == NULL) {
+    return false;
+  }
+
+  start += strlen(prefix);
+  const char *payload_start = strchr(start, ',');
+  if (payload_start == NULL) {
+    return false;
+  }
+  payload_start++;
+
+  while (*payload_start == ' ' || *payload_start == '\"') {
+    payload_start++;
+  }
+
+  size_t len = 0;
+  while (payload_start[len] != '\0' &&
+         payload_start[len] != '\r' &&
+         payload_start[len] != '\n' &&
+         payload_start[len] != '\"' &&
+         len < payload_size - 1) {
+    len++;
+  }
+
+  payload[len] = '\0';
+  memcpy(payload, payload_start, len);
+  payload[len] = '\0';
+  return len > 0;
+}
+
+static void mqtt_process_incoming_text(const char *message)
+{
+  char payload[32];
+
+  if (mqtt_extract_payload(message, payload, sizeof(payload))) {
+    cdc_write_text("[MQTT] RX payload: ");
+    cdc_write_text(payload);
+    cdc_write_text("\r\n");
+    mqtt_handle_payload(payload);
+  }
+}
+
+void esp8285_wifi_task(void)
+{
+  enum {
+    WIFI_STEP_AT,
+    WIFI_STEP_ECHO_OFF,
+    WIFI_STEP_STATION_MODE,
+    WIFI_STEP_JOIN_AP,
+    WIFI_STEP_QUERY_IP,
+    MQTT_STEP_USERCFG,
+    MQTT_STEP_CONNCFG,
+    MQTT_STEP_CONN,
+    MQTT_STEP_SUBSCRIBE,
+    MQTT_STEP_PUBLISH_ONLINE,
+    MQTT_STEP_PUBLISH_STATE,
+    ESP_STEP_READY,
+    ESP_STEP_FAILED,
+  };
+
+  typedef struct {
+    const char *command;
+    const char *log_command;
+    const char *success_token;
+    uint32_t timeout_ms;
+  } esp_command_t;
+
+  static const esp_command_t commands[] = {
+    [WIFI_STEP_AT] = {
+      .command = "AT",
+      .log_command = "AT",
+      .success_token = "OK",
+      .timeout_ms = ESP8285_RESPONSE_TIMEOUT_MS,
+    },
+    [WIFI_STEP_ECHO_OFF] = {
+      .command = "ATE0",
+      .log_command = "ATE0",
+      .success_token = "OK",
+      .timeout_ms = ESP8285_RESPONSE_TIMEOUT_MS,
+    },
+    [WIFI_STEP_STATION_MODE] = {
+      .command = "AT+CWMODE=1",
+      .log_command = "AT+CWMODE=1",
+      .success_token = "OK",
+      .timeout_ms = ESP8285_RESPONSE_TIMEOUT_MS,
+    },
+    [WIFI_STEP_JOIN_AP] = {
+      .command = "AT+CWJAP=\"" WIFI_SSID "\",\"" WIFI_PASSWORD "\"",
+      .log_command = "AT+CWJAP=\"" WIFI_SSID "\",\"********\"",
+      .success_token = "WIFI GOT IP",
+      .timeout_ms = ESP8285_JOIN_TIMEOUT_MS,
+    },
+    [WIFI_STEP_QUERY_IP] = {
+      .command = "AT+CIFSR",
+      .log_command = "AT+CIFSR",
+      .success_token = "OK",
+      .timeout_ms = ESP8285_RESPONSE_TIMEOUT_MS,
+    },
+    [MQTT_STEP_USERCFG] = {
+      .command = "AT+MQTTUSERCFG=0,1,\"" MQTT_CLIENT_ID "\",\"\",\"\",0,0,\"\"",
+      .log_command = "AT+MQTTUSERCFG=0,1,\"" MQTT_CLIENT_ID "\",\"\",\"\",0,0,\"\"",
+      .success_token = "OK",
+      .timeout_ms = ESP8285_RESPONSE_TIMEOUT_MS,
+    },
+    [MQTT_STEP_CONNCFG] = {
+      .command = "AT+MQTTCONNCFG=0,120,0,\"" MQTT_AVAILABILITY_TOPIC "\",\"offline\",0,1",
+      .log_command = "AT+MQTTCONNCFG=0,120,0,\"" MQTT_AVAILABILITY_TOPIC "\",\"offline\",0,1",
+      .success_token = "OK",
+      .timeout_ms = ESP8285_RESPONSE_TIMEOUT_MS,
+    },
+    [MQTT_STEP_CONN] = {
+      .command = "AT+MQTTCONN=0,\"" MQTT_HOST "\"," MQTT_PORT_TEXT ",1",
+      .log_command = "AT+MQTTCONN=0,\"" MQTT_HOST "\"," MQTT_PORT_TEXT ",1",
+      .success_token = "OK",
+      .timeout_ms = MQTT_CONNECT_TIMEOUT_MS,
+    },
+    [MQTT_STEP_SUBSCRIBE] = {
+      .command = "AT+MQTTSUB=0,\"" MQTT_CMD_TOPIC "\",0",
+      .log_command = "AT+MQTTSUB=0,\"" MQTT_CMD_TOPIC "\",0",
+      .success_token = "OK",
+      .timeout_ms = ESP8285_RESPONSE_TIMEOUT_MS,
+    },
+    [MQTT_STEP_PUBLISH_ONLINE] = {
+      .command = "AT+MQTTPUB=0,\"" MQTT_AVAILABILITY_TOPIC "\",\"online\",0,1",
+      .log_command = "AT+MQTTPUB=0,\"" MQTT_AVAILABILITY_TOPIC "\",\"online\",0,1",
+      .success_token = "OK",
+      .timeout_ms = ESP8285_RESPONSE_TIMEOUT_MS,
+    },
+  };
+
+  static bool started = false;
+  static bool command_sent = false;
+  static uint8_t step = WIFI_STEP_AT;
+  static uint32_t next_command_ms = 0;
+  static uint32_t response_deadline_ms = 0;
+  static char response[512];
+  static size_t response_len = 0;
+  static uint32_t last_availability_publish_ms = 0;
+  static char incoming[512];
+  static size_t incoming_len = 0;
+
+  uint32_t now = board_millis();
+
+  if (!started) {
+    started = true;
+    set_network_status(TFT_NETWORK_INIT);
+    cdc_write_text("\r\n[ESP8285] Wi-Fi/MQTT sequence started\r\n");
+  }
+
+  if (step == ESP_STEP_FAILED) {
+    return;
+  }
+
+  if (step == ESP_STEP_READY) {
+    while (uart_is_readable(ESP8285_UART_ID) && incoming_len < sizeof(incoming) - 1) {
+      incoming[incoming_len++] = (char) uart_getc(ESP8285_UART_ID);
+    }
+    incoming[incoming_len] = '\0';
+
+    if (incoming_len > 0 && strstr(incoming, "\n") != NULL) {
+      cdc_write_text("[ESP8285] RX:\r\n");
+      cdc_write_text(incoming);
+
+      if (strstr(incoming, "+MQTTDISCONNECTED") != NULL) {
+        cdc_write_text("[ESP8285] MQTT disconnected, reconnecting\r\n");
+        mqtt_ready = false;
+        set_network_status(TFT_NETWORK_WIFI);
+        step = MQTT_STEP_CONN;
+        command_sent = false;
+        next_command_ms = now + ESP8285_COMMAND_DELAY_MS;
+        incoming_len = 0;
+        incoming[0] = '\0';
+        return;
+      }
+
+      mqtt_process_incoming_text(incoming);
+      incoming_len = 0;
+      incoming[0] = '\0';
+    } else if (incoming_len >= sizeof(incoming) - 1) {
+      incoming_len = 0;
+      incoming[0] = '\0';
+    }
+
+    if (mqtt_state_publish_requested) {
+      mqtt_state_publish_requested = false;
+      step = MQTT_STEP_PUBLISH_STATE;
+      command_sent = false;
+      next_command_ms = now;
+      return;
+    }
+
+    if (now - last_availability_publish_ms >= MQTT_AVAILABILITY_INTERVAL_MS) {
+      last_availability_publish_ms = now;
+      step = MQTT_STEP_PUBLISH_ONLINE;
+      command_sent = false;
+      next_command_ms = now;
+      return;
+    }
+    return;
+  }
+
+  if (!command_sent) {
+    const char *command = NULL;
+    const char *log_command = NULL;
+
+    if ((int32_t)(now - next_command_ms) < 0) {
+      return;
+    }
+
+    while (uart_is_readable(ESP8285_UART_ID)) {
+      (void) uart_getc(ESP8285_UART_ID);
+    }
+
+    if (step == MQTT_STEP_PUBLISH_STATE) {
+      mqtt_publish_state();
+      command_sent = true;
+      response_len = 0;
+      memset(response, 0, sizeof(response));
+      response_deadline_ms = now + ESP8285_RESPONSE_TIMEOUT_MS;
+      return;
+    }
+
+    command = commands[step].command;
+    log_command = commands[step].log_command;
+    response_len = 0;
+    memset(response, 0, sizeof(response));
+    esp8285_write_command(command);
+    cdc_write_line_for_command("[ESP8285] TX: ", log_command);
+
+    response_deadline_ms = now + commands[step].timeout_ms;
+    command_sent = true;
+    return;
+  }
+
+  while (uart_is_readable(ESP8285_UART_ID) && response_len < sizeof(response) - 1) {
+    response[response_len++] = (char) uart_getc(ESP8285_UART_ID);
+  }
+  response[response_len] = '\0';
+
+  const char *success_token = step == MQTT_STEP_PUBLISH_STATE ? "OK" : commands[step].success_token;
+  if (response_len > 0 && esp8285_response_has_success(response, success_token)) {
+    cdc_write_text("[ESP8285] RX:\r\n");
+    cdc_write_text(response);
+    cdc_write_text("[ESP8285] RESULT: OK\r\n");
+
+    step++;
+    command_sent = false;
+    next_command_ms = now + ESP8285_COMMAND_DELAY_MS;
+
+    if (step == MQTT_STEP_USERCFG) {
+      set_network_status(TFT_NETWORK_WIFI);
+    }
+
+    if (step == ESP_STEP_READY) {
+      if (!mqtt_ready) {
+        mqtt_ready = true;
+        set_network_status(TFT_NETWORK_MQTT);
+        mqtt_state_publish_requested = false;
+        last_availability_publish_ms = now - MQTT_AVAILABILITY_INTERVAL_MS;
+        cdc_write_text("[ESP8285] MQTT ready\r\n");
+      }
+    }
+    return;
+  }
+
+  if (response_len > 0 && strstr(response, "ERROR") != NULL) {
+    cdc_write_text("[ESP8285] RX:\r\n");
+    cdc_write_text(response);
+    cdc_write_text("[ESP8285] RESULT: ERROR\r\n");
+    mqtt_ready = false;
+    if (step >= MQTT_STEP_USERCFG) {
+      set_network_status(TFT_NETWORK_WIFI);
+    } else {
+      set_network_status(TFT_NETWORK_OFF);
+    }
+    step = ESP_STEP_FAILED;
+    return;
+  }
+
+  if ((int32_t)(now - response_deadline_ms) < 0) {
+    return;
+  }
+
+  if (response_len > 0) {
+    cdc_write_text("[ESP8285] RX:\r\n");
+    cdc_write_text(response);
+    cdc_write_text("[ESP8285] RESULT: EXPECTED TOKEN NOT FOUND\r\n");
+  } else {
+    cdc_write_text("[ESP8285] RESULT: TIMEOUT\r\n");
+  }
+
+  mqtt_ready = false;
+  if (step >= MQTT_STEP_USERCFG) {
+    set_network_status(TFT_NETWORK_WIFI);
+  } else {
+    set_network_status(TFT_NETWORK_OFF);
+  }
+  step = ESP_STEP_FAILED;
 }
 
 //--------------------------------------------------------------------+
@@ -194,9 +656,8 @@ void button_task(void)
 
   debounced_pressed = raw_pressed;
   if (debounced_pressed) {
-    current_switch_value = current_switch_value == '0' ? '1' : '0';
-    save_boot_selection();
-    tft_refresh_requested = true;
+    uint8_t next_value = current_switch_value == '0' ? '1' : '0';
+    (void) set_boot_selection(next_value, "button");
   }
 }
 
@@ -308,13 +769,17 @@ void led_blinking_task(void)
 void tft_display_task(void)
 {
   static uint8_t previous_switch_value = 0;
+  static tft_network_status_t previous_network_status = TFT_NETWORK_INIT;
   uint8_t switch_value = read_switch_value();
 
-  if (!tft_refresh_requested && switch_value == previous_switch_value) {
+  if (!tft_refresh_requested &&
+      switch_value == previous_switch_value &&
+      current_network_status == previous_network_status) {
     return;
   }
 
-  tft_show_boot_selection(switch_value);
+  tft_show_boot_selection(switch_value, current_network_status);
   previous_switch_value = switch_value;
+  previous_network_status = current_network_status;
   tft_refresh_requested = false;
 }

@@ -57,11 +57,14 @@ static const glyph_t font[] = {
   { 'c', { 0x00, 0x00, 0x0F, 0x10, 0x10, 0x10, 0x0F } },
   { 'd', { 0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F } },
   { 'e', { 0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E } },
+  { 'f', { 0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08 } },
   { 'i', { 0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E } },
   { 'k', { 0x10, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 } },
   { 'l', { 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E } },
+  { 'm', { 0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11 } },
   { 'n', { 0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11 } },
   { 'o', { 0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E } },
+  { 'q', { 0x00, 0x00, 0x0D, 0x13, 0x11, 0x13, 0x0D } },
   { 's', { 0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E } },
   { 't', { 0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06 } },
   { 'u', { 0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D } },
@@ -245,11 +248,13 @@ void tft_set_backlight(bool enabled)
   gpio_put(TFT_PIN_BLK, enabled);
 }
 
-void tft_show_boot_selection(uint8_t switch_value)
+void tft_show_boot_selection(uint8_t switch_value, tft_network_status_t network_status)
 {
   const char *system_name = "Unknown";
   const char *switch_text = "Switch ?";
+  const char *network_text = "net init";
   uint16_t accent = COLOR_RED;
+  uint16_t network_color = COLOR_WHITE;
 
   if (switch_value == '0') {
     system_name = "Ubuntu";
@@ -261,10 +266,31 @@ void tft_show_boot_selection(uint8_t switch_value)
     accent = COLOR_BLUE;
   }
 
+  switch (network_status) {
+    case TFT_NETWORK_WIFI:
+      network_text = "net wifi";
+      network_color = COLOR_GREEN;
+      break;
+    case TFT_NETWORK_MQTT:
+      network_text = "net mqtt";
+      network_color = COLOR_GREEN;
+      break;
+    case TFT_NETWORK_OFF:
+      network_text = "net off";
+      network_color = COLOR_RED;
+      break;
+    case TFT_NETWORK_INIT:
+    default:
+      network_text = "net init";
+      network_color = COLOR_WHITE;
+      break;
+  }
+
   tft_fill_rect(0, 0, TFT_WIDTH, TFT_HEIGHT, COLOR_DARK);
   tft_fill_rect(0, 0, TFT_WIDTH, 8, accent);
   tft_fill_rect(0, TFT_HEIGHT - 8, TFT_WIDTH, 8, accent);
-  tft_draw_centered_text(36, "Boot", COLOR_WHITE, COLOR_DARK, 3);
-  tft_draw_centered_text(74, system_name, accent, COLOR_DARK, 3);
-  tft_draw_centered_text(122, switch_text, COLOR_WHITE, COLOR_DARK, 2);
+  tft_draw_centered_text(28, "Boot", COLOR_WHITE, COLOR_DARK, 3);
+  tft_draw_centered_text(64, system_name, accent, COLOR_DARK, 3);
+  tft_draw_centered_text(108, switch_text, COLOR_WHITE, COLOR_DARK, 2);
+  tft_draw_centered_text(144, network_text, network_color, COLOR_DARK, 1);
 }
