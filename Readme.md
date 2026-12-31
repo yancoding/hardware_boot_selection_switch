@@ -56,6 +56,14 @@ Raspberry Pi Pico 主板参考照片：
 
 网络状态变化时只刷新顶部 24 行，切换系统时更新下方 136 行。固件每次主循环最多发送一行，初始化和刷新期间仍处理 USB 和按键。USB 挂起时关闭背光并暂停绘制，恢复后补画变化的内容。
 
+## V5 可打印外壳
+
+外壳适配本项目使用的 Type-C 版 RP2040 Pico W 兼容板、1.8 寸 TFT 屏和 5.5 mm 轻触按键。主板与屏幕并排固定在背板上，USB 从底部出线，背面可用双面胶竖贴在机箱前面板。外壳尺寸为 74 × 76 × 8.2 mm，含键帽总厚 9.0 mm。
+
+![V5 外壳与内部布局](enclosure-v5/views/Overview.png)
+
+首次打印建议先用[右半壳试件](enclosure-v5/print/Pico_check.3mf)核对 USB 和按键位置。[V5 打印与装配说明](enclosure-v5/README.md)中提供单色和四色 3MF、STL、STEP、参数化源码及[贴胶与装配图](enclosure-v5/Guide.pdf)。
+
 ## ESP8285 Wi-Fi 与 MQTT
 
 这块 RP2040 Pico W 兼容板的 Wi-Fi 模块是 ESP8285，原理图中它通过 UART 连接到 RP2040：
